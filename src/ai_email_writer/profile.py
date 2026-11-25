@@ -12,30 +12,32 @@ def build_candidate_profile_text() -> str:
     education = profile.get("education", "")
 
     skills = profile.get("technical_skills", [])
-    skills_text = "\n".join(f"{i}. {skill}" for i, skill in enumerate(skills, start=1))
+    skills_text = "\n".join(
+        f"{i}. {skill}"
+        for i, skill in enumerate(skills, start=1)
+    )
 
     projects = profile.get("projects", [])
-    projects_text = "\n".join(f"{i}. {proj}" for i, proj in enumerate(projects, start=1))
+    projects_text = "\n".join(
+        f"{i}. {proj}"
+        for i, proj in enumerate(projects, start=1)
+    )
 
-    return f"""Name: {name}
-
-Current Role: {current_role}
-Previous Role: {previous_role}
-
-Professional Experience:
-{experience}
-
-Education:
-{education}
-
-Technical Skills:
-
-{skills_text}
-
-Relevant Project Experience:
-
-{projects_text}
-"""
+    return (
+        f"Name: {name}\n\n"
+        f"Current Role: {current_role}\n"
+        f"Previous Role: {previous_role}\n\n"
+        f"Professional Experience:\n{experience}\n\n"
+        f"Education:\n{education}\n\n"
+        f"Technical Skills:\n\n{skills_text}\n\n"
+        f"Relevant Project Experience:\n\n"
+        f"{projects_text}\n"
+    )
 
 
-CANDIDATE_PROFILE = build_candidate_profile_text()
+def get_candidate_profile_text() -> str:
+    """
+    Return a freshly built candidate profile text.
+    Always reads the latest saved profile — never stale.
+    """
+    return build_candidate_profile_text()

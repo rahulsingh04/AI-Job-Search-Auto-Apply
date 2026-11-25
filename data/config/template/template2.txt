@@ -1,8 +1,12 @@
-Hi,
+Dear {name},
 
-I am currently working as {current_role}, with previous experience as {previous_role} and {experience} of professional experience. My background includes {education}, key skills in {key_skills}, and project experience in {project}.
+I am {candidate_name}, currently serving as {current_role}
+with {experience} of professional experience. I would like
+to respectfully introduce myself as a candidate who is
+actively exploring new opportunities.
 
-I would appreciate the opportunity to discuss how my profile aligns with your team's requirements. Please find my resume attached for your consideration.
+I have attached my resume and would be grateful for any
+suitable opening within your team.
 
-Best regards,  
+Warm regards,
 {candidate_name}

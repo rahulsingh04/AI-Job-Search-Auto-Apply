@@ -1,10 +1,11 @@
-Hi,
+Dear {name},
 
-I am currently working as {current_role}, with previous experience as {previous_role} and {experience} of professional experience.
+I hope you are doing well. I am {candidate_name}, currently
+working as {current_role} with {experience} of professional
+experience. I am writing to respectfully inquire about any
+relevant openings within your organization.
 
-My background includes {education}, with key strengths in **{key_skills}** and hands-on experience delivering projects such as **{project}**.
+Please find my resume attached. Thank you for your time.
 
-I would welcome the opportunity to discuss how my experience and skills align with your team's requirements. Please find my resume attached for your consideration.
-
-Best regards,  
+Sincerely,
 {candidate_name}

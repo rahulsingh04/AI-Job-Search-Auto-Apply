@@ -52,6 +52,21 @@ def get_email_config() -> Dict[str, Any]:
     return _read_json(CONFIG_DIR / "email_config.json")
 
 
+def save_candidate_profile(
+    new_profile: Dict[str, Any],
+) -> None:
+    """Save candidate profile and invalidate cache."""
+    get_candidate_profile.cache_clear()
+    _write_json(
+        CONFIG_DIR / "candidate_profile.json",
+        new_profile,
+    )
+    if MASTER_CONFIG_FILE.is_file():
+        master = load_project_config()
+        master["candidate_profile"] = new_profile
+        _write_json(MASTER_CONFIG_FILE, master)
+
+
 def save_email_config(new_email_cfg: Dict[str, Any]) -> None:
     """Save updated email settings and invalidate cache."""
     get_email_config.cache_clear()

@@ -96,7 +96,7 @@ path_from_py_launcher() {
 
 run_python_env_detection() {
     printf '\n%b\n' \
-        "${YELLOW}[STEP 2/5] Checking Python environment...${NC}"
+        "${YELLOW}[STEP 1/3] Checking Python environment...${NC}"
 
     _read_python_requirement
 

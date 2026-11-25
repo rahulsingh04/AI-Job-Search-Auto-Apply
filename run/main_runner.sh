@@ -8,20 +8,16 @@
 # GitHub:   https://github.com/rahulsingh04/AI-Job-Search-Auto-Apply
 #
 # Component scripts sourced (all in run/):
-#   1. colors_and_utils.sh  — ANSI colors + print helpers
+#   1. colors_and_utils.sh   — ANSI colors + print helpers
 #   2. banner_and_cleanup.sh — project banner + post-app cleanup
-#   3. ollama_setup.sh      — Ollama detect/install/model select
-#   4. python_env.sh        — Python interpreter detection
-#   5. config_updater.sh    — model_config.json update
-#   6. deps_installer.sh    — pip dependency install
-#   7. streamlit_launcher.sh — Streamlit app launch
+#   3. python_env.sh         — Python interpreter detection
+#   4. deps_installer.sh     — pip dependency install
+#   5. streamlit_launcher.sh — Streamlit app launch
 #
-# Flow:
-#   1. Detect/install Ollama and choose LLM model mode
-#   2. Find a compatible Python interpreter
-#   3. Update model_config.json with selected model
-#   4. Install project dependencies from pyproject.toml
-#   5. Launch Streamlit dashboard
+# Flow (LLM removed — template-only mode):
+#   1. Find a compatible Python interpreter
+#   2. Install project dependencies from pyproject.toml
+#   3. Launch Streamlit dashboard
 # ============================================================
 
 set -Eeuo pipefail
@@ -44,12 +40,10 @@ fi
 
 cd "$PROJECT_ROOT"
 
-# ── Source all component scripts ─────────────────────────────
+# ── Source component scripts ─────────────────────────────────
 source "$SCRIPT_DIR/colors_and_utils.sh"
 source "$SCRIPT_DIR/banner_and_cleanup.sh"
-source "$SCRIPT_DIR/ollama_setup.sh"
 source "$SCRIPT_DIR/python_env.sh"
-source "$SCRIPT_DIR/config_updater.sh"
 source "$SCRIPT_DIR/deps_installer.sh"
 source "$SCRIPT_DIR/streamlit_launcher.sh"
 
@@ -77,8 +71,6 @@ trap launcher_exit_trap EXIT
 show_project_banner
 
 # ── Run all steps ────────────────────────────────────────────
-run_ollama_setup        # Step 1: Ollama + model selection
-run_python_env_detection # Step 2: Python interpreter
-run_config_update       # Step 3: Update model config
-run_deps_install        # Step 4: Install dependencies
-run_streamlit_launch    # Step 5: Launch Streamlit
+run_python_env_detection  # Step 1: Python interpreter
+run_deps_install          # Step 2: Install dependencies
+run_streamlit_launch      # Step 3: Launch Streamlit

@@ -1,10 +1,18 @@
-Hi,
+Hi {name},
 
-I am interested in exploring suitable opportunities that align with my professional background. I currently work as {current_role} and previously worked as {previous_role}, with {experience} of experience.
+I am {candidate_name}, and I would like to respectfully introduce
+myself. Here is a brief overview of my profile:
 
-With an educational background in {education}, I have developed skills in **{key_skills}** and applied them through projects such as **{project}**.
+• Role       : {current_role}
+• Experience : {experience}
+• Skills     : {technical_skills}
+• Projects   : {projects}
 
-I would be glad to discuss how my experience and technical skills could contribute to your team. Please find my resume attached for your review.
+I believe my background aligns well with the kind of talent your
+organization values. I have attached my resume for your review
+and would welcome the chance to discuss any suitable openings.
 
-Best regards,  
+Thank you for your time and consideration.
+
+Best regards,
 {candidate_name}

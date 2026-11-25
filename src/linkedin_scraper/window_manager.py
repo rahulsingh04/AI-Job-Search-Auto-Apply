@@ -1,42 +1,85 @@
-"""Detect, launch, and focus the Edge browser window."""
+"""Detect, launch, and focus any browser window.
+
+Supports Edge, Chrome, Firefox, Brave, Opera.
+Falls back to the system default browser via
+webbrowser.open() if no known browser is found.
+Old Edge-specific names kept as aliases so existing
+callers (scroller.py, app.py) need no changes.
+"""
 
 import subprocess
 import time
+import webbrowser
+
 
 import pygetwindow as gw
 
 
-EDGE_TITLES = [
+# Keywords matched against window title (lowercase)
+BROWSER_TITLES = [
     "edge",
     "microsoft edge",
     "msedge",
+    "google chrome",
+    "chrome",
+    "mozilla firefox",
+    "firefox",
+    "brave",
+    "opera",
 ]
 
-EDGE_EXECUTABLES = [
-    r"C:\Program Files (x86)\Microsoft\Edge\Application"
-    r"\msedge.exe",
-    r"C:\Program Files\Microsoft\Edge\Application"
-    r"\msedge.exe",
+# Ordered list of browser executables to try
+BROWSER_EXECUTABLES = [
+    # Edge
+    (
+        r"C:\Program Files (x86)\Microsoft\Edge"
+        r"\Application\msedge.exe"
+    ),
+    (
+        r"C:\Program Files\Microsoft\Edge"
+        r"\Application\msedge.exe"
+    ),
     "msedge",
+    # Chrome
+    (
+        r"C:\Program Files\Google\Chrome"
+        r"\Application\chrome.exe"
+    ),
+    (
+        r"C:\Program Files (x86)\Google\Chrome"
+        r"\Application\chrome.exe"
+    ),
+    "chrome",
+    # Firefox
+    (
+        r"C:\Program Files\Mozilla Firefox\firefox.exe"
+    ),
+    "firefox",
+    # Brave
+    (
+        r"C:\Program Files\BraveSoftware\Brave-Browser"
+        r"\Application\brave.exe"
+    ),
+    "brave",
 ]
 
+# Backward-compat alias
+EDGE_TITLES = BROWSER_TITLES
+EDGE_EXECUTABLES = BROWSER_EXECUTABLES
 
-def find_edge_window() -> object | None:
-    """Find the first visible Edge browser window."""
-    all_windows = gw.getAllWindows()
-    for window in all_windows:
+
+def find_browser_window() -> object | None:
+    """Find the first visible browser window (any browser)."""
+    for window in gw.getAllWindows():
         title_lower = (window.title or "").lower()
-        if any(
-            edge_kw in title_lower
-            for edge_kw in EDGE_TITLES
-        ):
+        if any(kw in title_lower for kw in BROWSER_TITLES):
             if window.visible:
                 return window
     return None
 
 
-def focus_edge_window(window) -> bool:
-    """Bring Edge window to foreground and maximize."""
+def focus_browser_window(window) -> bool:
+    """Bring browser window to foreground."""
     try:
         if window.isMinimized:
             window.restore()
@@ -48,33 +91,22 @@ def focus_edge_window(window) -> bool:
         return False
 
 
-def launch_edge(url: str) -> bool:
-    """Launch Edge browser with the given URL."""
-    for exe in EDGE_EXECUTABLES:
+def launch_browser(url: str) -> bool:
+    """
+    Open URL in a browser.
+    1. Try known browser executables in order.
+    2. Fall back to system default via webbrowser.open().
+    """
+    for exe in BROWSER_EXECUTABLES:
         try:
-            subprocess.Popen(
-                [exe, url],
-                shell=False,
-            )
+            subprocess.Popen([exe, url], shell=False)
             time.sleep(4)
             return True
         except (FileNotFoundError, OSError):
             continue
 
-    # Fallback: use Windows start command
+    # System default browser (respects user's OS setting)
     try:
-        subprocess.Popen(
-            ["cmd", "/c", "start", "msedge", url],
-            shell=False,
-        )
-        time.sleep(4)
-        return True
-    except Exception:
-        pass
-
-    # Last resort: open with default browser
-    try:
-        import webbrowser
         webbrowser.open(url)
         time.sleep(3)
         return True
@@ -82,15 +114,14 @@ def launch_edge(url: str) -> bool:
         return False
 
 
-def get_edge_window_region() -> dict | None:
+def get_browser_window_region() -> dict | None:
     """
-    Return screen coordinates of Edge window content area.
-    Returns {top, left, width, height} or None if not found.
+    Return screen coordinates of browser content area.
+    Returns {top, left, width, height} or None.
     """
-    window = find_edge_window()
+    window = find_browser_window()
     if window is None:
         return None
-
     return {
         "top": max(0, window.top + 80),
         "left": max(0, window.left),
@@ -99,34 +130,42 @@ def get_edge_window_region() -> dict | None:
     }
 
 
-def ensure_edge_ready(url: str) -> bool:
+def ensure_browser_ready(url: str) -> bool:
     """
-    Ensure Edge is open and focused with the given URL.
-    Launches Edge if not already running.
-    Returns True if ready, False on failure.
+    Ensure a browser is open and focused on url.
+    Launches the browser if none is detected.
+    Returns True when ready (or optimistically on
+    title-detection failure after launch).
     """
-    window = find_edge_window()
+    window = find_browser_window()
 
     if window is None:
-        launched = launch_edge(url)
+        launched = launch_browser(url)
         if not launched:
             return False
         time.sleep(3)
-        window = find_edge_window()
+        window = find_browser_window()
 
     if window is None:
-        # Edge launched but window title not matched yet
-        # Try one more time after extra wait
         time.sleep(3)
-        window = find_edge_window()
+        window = find_browser_window()
 
     if window is None:
-        # Still not found — browser may have opened but
-        # title detection failed; return True optimistically
-        # so scraping can still attempt to proceed
+        # Browser opened but title not matched yet;
+        # proceed optimistically so scraping can start.
         return True
 
-    return focus_edge_window(window)
+    return focus_browser_window(window)
+
+
+# ==============================================================
+# Backward-compatibility aliases (Edge-named → generic)
+# ==============================================================
+find_edge_window = find_browser_window
+focus_edge_window = focus_browser_window
+launch_edge = launch_browser
+get_edge_window_region = get_browser_window_region
+ensure_edge_ready = ensure_browser_ready
 
 
 def build_linkedin_job_search_url(
@@ -152,6 +191,6 @@ def build_linkedin_job_search_url(
         query = quote_plus(combined)
 
     return (
-        f"https://www.linkedin.com/jobs/search/"
+        "https://www.linkedin.com/jobs/search/"
         f"?keywords={query}"
     )

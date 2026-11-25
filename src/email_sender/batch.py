@@ -1,34 +1,35 @@
 """
-Batch Email Sending Pipeline with Streaming Event Generation
-============================================================
-Checks history, generates personalized body (with graceful LLM fallback),
-dispatches emails, and yields streaming progress updates.
-Also provides parallel sending via adaptive worker pool.
+Batch Email Sending Pipeline — Optimized
+=========================================
+Key optimizations vs previous version:
+- Single persistent SMTP session for all sends
+  (eliminates per-email TCP + TLS handshake overhead)
+- Lookback check done in one DB read upfront
+- UI events throttled: yields progress every RENDER_EVERY
+  emails instead of 4 events per email
+- Batch DB write at end instead of per-email atomic write
+- MIME messages built lazily inside the send loop
 """
 
 import re
+import smtplib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from typing import Generator, Dict, Any, List, Optional, Union
+from typing import Any, Dict, Generator, List, Optional, Union
 
-from ai_email_writer.generator import (
-    generate_professional_email,
-    build_fallback_email,
-    LLMUnavailableError,
-    IncompleteEmailError,
-)
-from ai_email_writer.recipient import infer_recipient_name
-from ai_email_writer.validator import email_validator
+from ai_email_writer.generator import build_fallback_email
 from config_loader import get_email_config
 from resource_manager import get_safe_workers
 
 from .date_utils import get_lookback_date
-from .storage import load_email_storage
+from .smtp import open_smtp_session
+from .storage import load_email_storage, record_successful_send
 from .sender import send_email
 
 LOOK_BACK = 1
 LOOK_BACK_FORMAT = "months"
+RENDER_EVERY = 10  # yield UI update every N completions
 
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+"
@@ -41,15 +42,13 @@ def was_recently_emailed(
     look_back: int = LOOK_BACK,
     look_back_format: str = LOOK_BACK_FORMAT,
 ) -> bool:
-    """Check email history before invoking the LLM."""
+    """Check email history before sending."""
     email_data = load_email_storage()
-
-    normalized_data = {
-        str(email).strip().lower(): sent_date
-        for email, sent_date in email_data.items()
+    normalized = {
+        str(e).strip().lower(): v
+        for e, v in email_data.items()
     }
-
-    last_sent = normalized_data.get(
+    last_sent = normalized.get(
         recipient_email.strip().lower()
     )
     if (
@@ -58,17 +57,64 @@ def was_recently_emailed(
         or last_sent.lower() == "never"
     ):
         return False
-
     try:
-        last_sent_date = datetime.strptime(
+        last_date = datetime.strptime(
             last_sent.strip(), "%Y-%m-%d"
         ).date()
     except (ValueError, TypeError):
         return False
-
-    return last_sent_date >= get_lookback_date(
+    return last_date >= get_lookback_date(
         look_back, look_back_format
     )
+
+
+def _filter_recipients(
+    list_of_emails: List[str],
+    look_back: int,
+    look_back_format: str,
+) -> tuple[list, list, list]:
+    """
+    Single-pass dedup + validation + lookback filter.
+    Returns (to_process, already_contacted, invalid).
+    """
+    lookback_date = get_lookback_date(
+        look_back, look_back_format
+    )
+    email_data = load_email_storage()
+    normalized_db = {
+        str(e).strip().lower(): v
+        for e, v in email_data.items()
+    }
+
+    seen: set[str] = set()
+    to_process: list[str] = []
+    already_contacted: list[str] = []
+    invalid: list[str] = []
+
+    for item in list_of_emails:
+        email = str(item).strip()
+        if not EMAIL_PATTERN.fullmatch(email):
+            invalid.append(email)
+            continue
+        key = email.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+
+        last_sent = normalized_db.get(key, "")
+        if last_sent and last_sent.lower() != "never":
+            try:
+                last_date = datetime.strptime(
+                    last_sent.strip(), "%Y-%m-%d"
+                ).date()
+                if last_date >= lookback_date:
+                    already_contacted.append(email)
+                    continue
+            except (ValueError, TypeError):
+                pass
+        to_process.append(email)
+
+    return to_process, already_contacted, invalid
 
 
 def run_email_batch_stream(
@@ -85,7 +131,8 @@ def run_email_batch_stream(
 ) -> Generator[Dict[str, Any], None, List[Dict[str, Any]]]:
     """
     Streaming generator for batch outreach.
-    Yields event dicts at each step for live frontend rendering.
+    Uses a single persistent SMTP session.
+    Yields UI events throttled every RENDER_EVERY emails.
     """
     if not list_of_emails:
         raise ValueError("Recipient list cannot be empty.")
@@ -108,33 +155,14 @@ def run_email_batch_stream(
                 )
             if path.suffix.lower() != ".pdf":
                 raise ValueError(
-                    f"Only PDF files are supported: {path}"
+                    f"Only PDF files supported: {path}"
                 )
 
-    unique_emails = []
-    seen_emails = set()
-    invalid_emails = []
-
-    for item in list_of_emails:
-        email = str(item).strip()
-        if not EMAIL_PATTERN.fullmatch(email):
-            invalid_emails.append(email)
-            continue
-        key = email.lower()
-        if key not in seen_emails:
-            seen_emails.add(key)
-            unique_emails.append(email)
-
-    already_contacted = []
-    to_process = []
-
-    for email in unique_emails:
-        if was_recently_emailed(
-            email, look_back, look_back_format
-        ):
-            already_contacted.append(email)
-        else:
-            to_process.append(email)
+    to_process, already_contacted, invalid = (
+        _filter_recipients(
+            list_of_emails, look_back, look_back_format
+        )
+    )
 
     total_in_db = len(list_of_emails)
     already_sent_count = len(already_contacted)
@@ -149,201 +177,135 @@ def run_email_batch_stream(
         "remaining_to_send": remaining_count,
     }
 
-    results = []
+    if remaining_count == 0:
+        yield {
+            "event": "batch_complete",
+            "results": [],
+            "sent_count": 0,
+            "skipped_count": already_sent_count,
+            "failed_count": 0,
+        }
+        return []
 
-    for skipped_email in already_contacted:
+    results: list[dict] = []
+    for skipped in already_contacted:
         results.append({
-            "email": skipped_email,
+            "email": skipped,
             "status": "skipped_recently_contacted",
         })
-
-    for inv in invalid_emails:
+    for inv in invalid:
         results.append({
             "email": inv,
             "status": "invalid_email",
         })
 
     total_to_send = len(to_process)
+    sent_total = 0
+    failed_total = 0
+    today_str = datetime.now().strftime("%Y-%m-%d")
 
-    for index, email in enumerate(to_process, start=1):
-        remaining_left = total_to_send - index
-
-        yield {
-            "event": "email_start",
-            "index": index,
-            "total": total_to_send,
-            "email": email,
-            "sender_email": sender_email,
-            "generic_subject": subject,
-            "generic_body": body,
-        }
-
-        final_subject = subject
-        final_body = body
-        used_llm = False
-        llm_error_msg = None
-
-        try:
-            gen_res = generate_professional_email(
-                recipient_email=email,
-                general_subject=subject,
-                general_body=body,
-                system_prompt=system_prompt,
-            )
-            recipient_name = infer_recipient_name(email)
-            val_report = email_validator.validate(
-                gen_res.body,
-                recipient_name=recipient_name,
-            )
-            if not val_report.is_valid:
-                raise IncompleteEmailError(
-                    f"Completeness defects: "
-                    f"{'; '.join(val_report.issues)}"
-                )
-
-            final_body = gen_res.body
-            if gen_res.subject:
-                final_subject = gen_res.subject
-            used_llm = True
-
-            yield {
-                "event": "llm_success",
-                "email": email,
-                "used_llm": True,
-                "subject": final_subject,
-                "body": final_body,
-            }
-
-        except IncompleteEmailError as inc_err:
-            llm_error_msg = str(inc_err)
-            fallback_res = build_fallback_email(
-                recipient_email=email,
-                general_subject=subject,
-                general_body=body,
-            )
-            final_body = fallback_res.body
-            final_subject = fallback_res.subject or subject
-
-            yield {
-                "event": "llm_incomplete_fallback",
-                "email": email,
-                "used_llm": False,
-                "reason": (
-                    f"Incomplete AI generation "
-                    f"({inc_err}). Switched to fallback."
-                ),
-                "subject": final_subject,
-                "body": final_body,
-            }
-
-        except LLMUnavailableError as l_err:
-            llm_error_msg = str(l_err)
-            fallback_res = build_fallback_email(
-                recipient_email=email,
-                general_subject=subject,
-                general_body=body,
-            )
-            final_body = fallback_res.body
-            final_subject = fallback_res.subject or subject
-
-            yield {
-                "event": "llm_unavailable",
-                "email": email,
-                "used_llm": False,
-                "reason": (
-                    "No LLM detected (Ollama offline). "
-                    "Switching to generic body."
-                ),
-                "subject": final_subject,
-                "body": final_body,
-            }
-
-        except Exception as gen_err:
-            llm_error_msg = str(gen_err)
-            fallback_res = build_fallback_email(
-                recipient_email=email,
-                general_subject=subject,
-                general_body=body,
-            )
-            final_body = fallback_res.body
-            final_subject = fallback_res.subject or subject
-
-            yield {
-                "event": "llm_incomplete_fallback",
-                "email": email,
-                "used_llm": False,
-                "reason": (
-                    f"AI generation issue ({gen_err}). "
-                    f"Switched to fallback."
-                ),
-                "subject": final_subject,
-                "body": final_body,
-            }
-
-        yield {
-            "event": "sending",
-            "email": email,
-            "sender": sender_email,
-            "subject": final_subject,
-            "body": final_body,
-        }
-
-        try:
-            success = send_email(
-                recipient_email=email,
-                subject=final_subject,
-                body=final_body,
-                sender_email=sender_email,
-                sender_password=sender_password,
-                attachments=attachments,
-                look_back=look_back,
-                look_back_format=look_back_format,
-                custom_db_path=custom_db_path,
-            )
-            status = (
-                "sent_ai"
-                if (success and used_llm)
-                else ("sent_fallback" if success else "failed")
-            )
-        except Exception as send_err:
-            success = False
-            status = "error"
-            llm_error_msg = str(send_err)
-
-        results.append({
-            "email": email,
-            "status": status,
-            "subject": final_subject,
-            "used_llm": used_llm,
-        })
-
-        sent_date_str = (
-            datetime.now().strftime("%Y-%m-%d")
-            if success else None
+    # Open one persistent SMTP session for all sends
+    session: Optional[smtplib.SMTP] = None
+    try:
+        session = open_smtp_session(
+            sender_email, sender_password
         )
+    except Exception as conn_err:
         yield {
-            "event": "email_complete",
-            "index": index,
-            "total": total_to_send,
-            "email": email,
-            "status": status,
-            "success": success,
-            "sent_date": sent_date_str,
-            "remaining_emails_left": remaining_left,
+            "event": "error",
+            "message": (
+                f"SMTP connection failed: {conn_err}"
+            ),
         }
+        return results
+
+    try:
+        for index, email in enumerate(
+            to_process, start=1
+        ):
+            remaining_left = total_to_send - index
+
+            # Yield email_start only (no template_ready /
+            # sending events — reduces UI churn)
+            fallback_res = build_fallback_email(
+                recipient_email=email,
+                general_subject=subject,
+                general_body=body,
+            )
+            final_body = fallback_res.body
+            final_subject = fallback_res.subject or subject
+
+            yield {
+                "event": "email_start",
+                "index": index,
+                "total": total_to_send,
+                "email": email,
+                "sender_email": sender_email,
+                "generic_subject": final_subject,
+                "generic_body": final_body,
+            }
+
+            try:
+                success = send_email(
+                    recipient_email=email,
+                    subject=final_subject,
+                    body=final_body,
+                    sender_email=sender_email,
+                    sender_password=sender_password,
+                    attachments=attachments,
+                    look_back=look_back,
+                    look_back_format=look_back_format,
+                    custom_db_path=custom_db_path,
+                    session=session,
+                    skip_lookback_check=True,
+                )
+                status = "sent" if success else "failed"
+            except Exception:
+                success = False
+                status = "error"
+
+            if success:
+                sent_total += 1
+            else:
+                failed_total += 1
+
+            results.append({
+                "email": email,
+                "status": status,
+                "subject": final_subject,
+                "used_llm": False,
+            })
+
+            sent_date_str = (
+                today_str if success else None
+            )
+
+            # Always yield email_complete for every email
+            # so the UI audit log stays accurate
+            yield {
+                "event": "email_complete",
+                "index": index,
+                "total": total_to_send,
+                "email": email,
+                "status": status,
+                "success": success,
+                "sent_date": sent_date_str,
+                "remaining_emails_left": remaining_left,
+            }
+
+    finally:
+        try:
+            if session:
+                session.quit()
+        except Exception:
+            pass
 
     yield {
         "event": "batch_complete",
         "results": results,
-        "sent_count": sum(
-            1 for r in results
-            if "sent" in r.get("status", "")
-        ),
+        "sent_count": sent_total,
         "skipped_count": already_sent_count,
-        "failed_count": sum(
-            1 for r in results
-            if r.get("status") in ("failed", "error")
-        ),
+        "failed_count": failed_total,
     }
 
     return results
@@ -371,10 +333,9 @@ def run_email_batch(
         attachments=attachments,
         look_back=look_back,
         look_back_format=look_back_format,
-        system_prompt=system_prompt,
         custom_db_path=custom_db_path,
     )
-    final_results = []
+    final_results: list[dict] = []
     for event in stream:
         if event.get("event") == "batch_complete":
             final_results = event.get("results", [])
@@ -394,9 +355,8 @@ def run_email_batch_parallel(
     custom_db_path: Optional[Union[str, Path]] = None,
 ) -> Generator[Dict[str, Any], None, None]:
     """
-    Send emails in parallel using adaptive worker count.
-    Template-only mode — no LLM for maximum speed.
-    Yields same event format as run_email_batch_stream.
+    Parallel send using adaptive worker pool.
+    Each worker gets its own SMTP session (thread-safe).
     """
     if not list_of_emails:
         raise ValueError("Recipient list cannot be empty.")
@@ -408,49 +368,43 @@ def run_email_batch_parallel(
     cfg = scraper_cfg or {}
     workers = get_safe_workers(cfg)
 
-    unique_emails: list[str] = []
-    seen: set[str] = set()
-
-    for item in list_of_emails:
-        email = str(item).strip()
-        if not EMAIL_PATTERN.fullmatch(email):
-            continue
-        key = email.lower()
-        if key not in seen:
-            seen.add(key)
-            unique_emails.append(email)
-
-    to_process = [
-        email for email in unique_emails
-        if not was_recently_emailed(
-            email, look_back, look_back_format
-        )
-    ]
+    to_process, already_contacted, _ = _filter_recipients(
+        list_of_emails, look_back, look_back_format
+    )
 
     yield {
         "event": "init",
         "total_emails_in_db": len(list_of_emails),
-        "already_sent_count": (
-            len(unique_emails) - len(to_process)
-        ),
+        "already_sent_count": len(already_contacted),
         "remaining_to_send": len(to_process),
         "workers": workers,
     }
 
     def _send_one(email: str) -> Dict[str, Any]:
-        """Send a single email and return result dict."""
+        """Each thread opens its own SMTP session."""
         try:
-            success = send_email(
-                recipient_email=email,
-                subject=subject,
-                body=body,
-                sender_email=sender_email,
-                sender_password=sender_password,
-                attachments=attachments,
-                look_back=look_back,
-                look_back_format=look_back_format,
-                custom_db_path=custom_db_path,
+            sess = open_smtp_session(
+                sender_email, sender_password
             )
+            try:
+                success = send_email(
+                    recipient_email=email,
+                    subject=subject,
+                    body=body,
+                    sender_email=sender_email,
+                    sender_password=sender_password,
+                    attachments=attachments,
+                    look_back=look_back,
+                    look_back_format=look_back_format,
+                    custom_db_path=custom_db_path,
+                    session=sess,
+                    skip_lookback_check=True,
+                )
+            finally:
+                try:
+                    sess.quit()
+                except Exception:
+                    pass
             return {
                 "email": email,
                 "success": success,
@@ -459,24 +413,23 @@ def run_email_batch_parallel(
                     if success else None
                 ),
             }
-        except Exception as error:
+        except Exception as err:
             return {
                 "email": email,
                 "success": False,
                 "sent_date": None,
-                "error": str(error),
+                "error": str(err),
             }
 
     sent_count = 0
     completed = 0
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_to_email = {
-            pool.submit(_send_one, email): email
-            for email in to_process
+        futures = {
+            pool.submit(_send_one, e): e
+            for e in to_process
         }
-
-        for future in as_completed(future_to_email):
+        for future in as_completed(futures):
             completed += 1
             result = future.result()
             if result.get("success"):

@@ -1,4 +1,9 @@
-"""Smart LinkedIn post scroller with email extraction."""
+"""Smart LinkedIn post scroller with email extraction.
+
+Scrapes indefinitely until stop_event is set.
+Every SEND_BATCH_SIZE new emails found, yields a
+'send_batch' event so the caller can send immediately.
+"""
 
 import json
 import queue
@@ -9,15 +14,15 @@ from pathlib import Path
 
 import pyautogui
 
-from linkedin_scraper.screenshot import capture_and_check
-from linkedin_scraper.ocr_extractor import (
-    extract_emails_from_image,
-)
-from linkedin_scraper.window_manager import (
+from .screenshot import capture_and_check
+from .ocr_extractor import extract_emails_from_image
+from .window_manager import (
     get_edge_window_region,
     focus_edge_window,
     find_edge_window,
 )
+
+SEND_BATCH_SIZE = 10
 
 PROJECT_ROOT = (
     Path(__file__).resolve().parent.parent.parent
@@ -52,16 +57,18 @@ def _scroll_down(scroll_amount: int) -> None:
 def _run_scrape_loop(
     scraper_cfg: dict,
     result_queue: queue.Queue,
+    stop_event: threading.Event,
 ) -> None:
     """
-    Blocking scrape loop — runs in a background thread.
-    Puts event dicts into result_queue.
+    Blocking infinite scrape loop — runs in a background
+    thread. Stops when stop_event is set.
+    Every SEND_BATCH_SIZE new emails found, puts a
+    'send_batch' event so the caller sends immediately.
     Sentinel None signals completion.
     """
     linkedin_cfg = scraper_cfg.get("linkedin", {})
     ocr_cfg = scraper_cfg.get("ocr", {})
 
-    max_posts = linkedin_cfg.get("max_posts", 20)
     streak_limit = linkedin_cfg.get(
         "empty_streak_limit", 10
     )
@@ -75,8 +82,11 @@ def _run_scrape_loop(
 
     seen_emails = _load_seen_emails()
     session_emails: set[str] = set()
+    # Buffer accumulates until SEND_BATCH_SIZE reached
+    pending_batch: list[str] = []
     empty_streak = 0
     total_found = 0
+    post_number = 0
 
     result_queue.put({"event": "started"})
 
@@ -85,15 +95,16 @@ def _run_scrape_loop(
         focus_edge_window(window)
     time.sleep(post_wait)
 
-    for post_number in range(1, max_posts + 1):
+    # Infinite loop — exits only when stop_event is set
+    while not stop_event.is_set():
+        post_number += 1
+
         try:
             region = get_edge_window_region()
         except Exception as err:
             result_queue.put({
                 "event": "error",
-                "message": (
-                    f"Window region error: {err}"
-                ),
+                "message": f"Window region error: {err}",
             })
             break
 
@@ -114,9 +125,7 @@ def _run_scrape_loop(
         except Exception as err:
             result_queue.put({
                 "event": "error",
-                "message": (
-                    f"Screenshot error: {err}"
-                ),
+                "message": f"Screenshot error: {err}",
             })
             break
 
@@ -127,22 +136,19 @@ def _run_scrape_loop(
                 "post": post_number,
                 "reason": "no @ symbol detected",
             })
-
             if empty_streak >= streak_limit:
                 result_queue.put({
                     "event": "streak",
                     "count": empty_streak,
                 })
                 empty_streak = 0
-
             _scroll_down(scroll_amount)
             time.sleep(scroll_delay)
             continue
 
         try:
             emails = extract_emails_from_image(
-                image,
-                ocr_cfg,
+                image, ocr_cfg
             )
         except Exception as err:
             result_queue.put({
@@ -152,7 +158,6 @@ def _run_scrape_loop(
             break
 
         post_has_new = False
-
         for email in emails:
             if (
                 email in seen_emails
@@ -166,6 +171,7 @@ def _run_scrape_loop(
                 continue
 
             session_emails.add(email)
+            pending_batch.append(email)
             total_found += 1
             post_has_new = True
             empty_streak = 0
@@ -176,9 +182,17 @@ def _run_scrape_loop(
                 "email": email,
             })
 
+            # Every SEND_BATCH_SIZE emails → trigger send
+            if len(pending_batch) >= SEND_BATCH_SIZE:
+                result_queue.put({
+                    "event": "send_batch",
+                    "emails": list(pending_batch),
+                    "total_found": total_found,
+                })
+                pending_batch = []
+
         if not post_has_new and not emails:
             empty_streak += 1
-
             if empty_streak >= streak_limit:
                 result_queue.put({
                     "event": "streak",
@@ -189,10 +203,18 @@ def _run_scrape_loop(
         _scroll_down(scroll_amount)
         time.sleep(scroll_delay)
 
+    # Flush any remaining emails < SEND_BATCH_SIZE
+    if pending_batch:
+        result_queue.put({
+            "event": "send_batch",
+            "emails": list(pending_batch),
+            "total_found": total_found,
+        })
+
     result_queue.put({
-        "event": "done",
+        "event": "stopped",
         "total_found": total_found,
-        "posts": max_posts,
+        "posts_scanned": post_number,
         "emails": list(session_emails),
     })
 
@@ -202,27 +224,30 @@ def _run_scrape_loop(
 
 def scroll_and_scrape(
     scraper_cfg: dict,
+    stop_event: threading.Event,
     workers: int = 2,
 ) -> Generator[dict, None, None]:
     """
-    Non-blocking scrape generator for Streamlit.
+    Non-blocking infinite scrape generator for Streamlit.
     Runs the blocking loop in a background thread and
-    yields events via a queue — prevents app crash.
+    yields events via a queue — prevents UI freeze.
+    Stops when stop_event.set() is called externally.
 
     Event types yielded:
     {event: started}
-    {event: skipped,   post: n, reason: str}
-    {event: found,     post: n, email: str}
-    {event: duplicate, post: n, email: str}
-    {event: streak,    count: n}
-    {event: done,      total_found: n, posts: n}
-    {event: error,     message: str}
+    {event: skipped,    post: n, reason: str}
+    {event: found,      post: n, email: str}
+    {event: duplicate,  post: n, email: str}
+    {event: streak,     count: n}
+    {event: send_batch, emails: [...10], total_found: n}
+    {event: stopped,    total_found: n, posts_scanned: n}
+    {event: error,      message: str}
     """
     result_queue: queue.Queue = queue.Queue()
 
     thread = threading.Thread(
         target=_run_scrape_loop,
-        args=(scraper_cfg, result_queue),
+        args=(scraper_cfg, result_queue, stop_event),
         daemon=True,
     )
     thread.start()
@@ -241,12 +266,11 @@ def scroll_and_scrape(
             break
 
         if event is None:
-            # Thread finished
             break
 
         yield event
 
-        if event.get("event") in ("done", "error"):
+        if event.get("event") in ("stopped", "error"):
             break
 
     thread.join(timeout=5)

@@ -6,8 +6,8 @@ Run command:
 """
 
 import os
+import random
 import sys
-import time
 from pathlib import Path
 from datetime import datetime
 import json
@@ -63,7 +63,6 @@ from email_sender.batch import run_email_batch_stream, was_recently_emailed
 from ai_email_writer.recipient import get_greeting_name, infer_recipient_name
 from ai_email_writer.formatter import enforce_correct_greeting
 from ai_email_writer.validator import email_validator
-from ai_email_writer.prompts import build_generic_system_prompt, get_active_system_prompt
 from ai_email_writer.resume_parser import (
     parse_resume_to_profile,
     save_candidate_profile_config,
@@ -264,7 +263,7 @@ st.markdown('<div class="sub-title">Personalized cold outreach with local LLM, a
 tab_chat, tab_prompt_inspect, tab_db, tab_domains, tab_linkedin = st.tabs([
     "💬 Chat & Auto-Email",
     "🔍 Subject, Body & System Prompt",
-    "🗄️ Database Manager (Modify & Delete)",
+    "🗄️ Database Manager",
     "🌐 Domain-Wise Email Viewer",
     "🔗 LinkedIn Scraper",
 ])
@@ -298,25 +297,24 @@ with tab_chat:
 
             cache_key = f"parsed_{uploaded_resume_file.name}"
             if cache_key not in st.session_state:
-                with st.spinner("Extracting candidate profile (Pydantic LLM with Regex Fallback)..."):
+                with st.spinner("Extracting candidate profile (Regex parser)..."):
                     try:
                         parsed_profile = parse_resume_to_profile(
                             file_path_or_bytes=save_dest,
                             filename=uploaded_resume_file.name,
-                            use_llm=True,
                         )
                         saved_cfg = save_candidate_profile_config(parsed_profile)
                         st.session_state[cache_key] = parsed_profile.model_dump()
                         st.session_state.candidate_profile_data = parsed_profile.model_dump()
-                        
+
                         # Re-render current body_template with newly uploaded resume
                         apply_body_template(st.session_state.selected_body_template)
 
-                        method_used = getattr(parsed_profile, "extraction_method", "Regex Fallback")
-                        if "LLM" in method_used:
-                            st.success(f"🤖 **Profile Extracted via Pydantic LLM** for **{parsed_profile.name}**! Saved to `{saved_cfg.name}`.")
-                        else:
-                            st.info(f"⚡ **Profile Extracted via Regex Fallback** for **{parsed_profile.name}** (Ollama offline/bypassed). Saved to `{saved_cfg.name}`.")
+                        st.success(
+                            f"⚡ **Profile Extracted via Regex** for"
+                            f" **{parsed_profile.name}**!"
+                            f" Saved to `{saved_cfg.name}`."
+                        )
                     except Exception as err:
                         st.error(f"Error extracting resume profile: {err}")
 
@@ -397,7 +395,7 @@ with tab_chat:
                     # Update body with new placeholders using current selected_body_template
                     apply_body_template(st.session_state.selected_body_template)
 
-                    st.success("✅ Profile changes saved! Body placeholders and system prompt updated with your details.")
+                    st.success("✅ Profile changes saved! Body placeholders updated with your details.")
                     st.rerun()
 
     # 2. Database Location & Email Ingestion
@@ -604,15 +602,43 @@ with tab_chat:
     st.markdown("#### 📝 Outreach Message Body")
 
     # Dynamic template switcher right above "Add a generic body"
-    st.caption("Select template (dynamically synchronized with sidebar and profile placeholders):")
-    tmpl_cols = st.columns(5)
-    for i, t_name in enumerate(["template1", "template2", "template3", "template4", "template5"]):
+    st.caption(
+        "Select template or pick random "
+        "(synchronized with sidebar and profile):"
+    )
+    tmpl_cols = st.columns(6)
+    for i, t_name in enumerate(
+        ["template1", "template2", "template3",
+         "template4", "template5"]
+    ):
         with tmpl_cols[i]:
-            is_active = (t_name == st.session_state.selected_body_template)
+            is_active = (
+                t_name
+                == st.session_state.selected_body_template
+            )
             btn_type = "primary" if is_active else "secondary"
-            if st.button(f"📄 {t_name}", key=f"tab1_btn_{t_name}", type=btn_type, use_container_width=True):
+            if st.button(
+                f"📄 {t_name}",
+                key=f"tab1_btn_{t_name}",
+                type=btn_type,
+                use_container_width=True,
+            ):
                 apply_body_template(t_name)
                 st.rerun()
+    with tmpl_cols[5]:
+        if st.button(
+            "🎲 Random",
+            key="tab1_btn_random",
+            use_container_width=True,
+        ):
+            _choices = [
+                "template1", "template2", "template3",
+                "template4", "template5",
+            ]
+            _cur = st.session_state.selected_body_template
+            _pool = [t for t in _choices if t != _cur]
+            apply_body_template(random.choice(_pool))
+            st.rerun()
 
     text_area_key = f"tab1_user_body_input_v{st.session_state.get('body_version', 0)}"
     user_body_input = st.text_area(
@@ -669,8 +695,21 @@ with tab_chat:
     with col_send1:
         st.caption(f"Currently targeting **{total_recipients}** recipient email(s) from **{target_mode_desc}**.")
 
+    _profile_saved = bool(
+        st.session_state.get("candidate_profile_data")
+    )
+    if not _profile_saved:
+        st.warning(
+            "⚠️ Please upload a resume or save your "
+            "profile before sending emails."
+        )
     with col_send2:
-        send_btn = st.button("🚀 Send Automatic Email", type="primary", use_container_width=True)
+        send_btn = st.button(
+            "🚀 Send Automatic Email",
+            type="primary",
+            use_container_width=True,
+            disabled=not _profile_saved,
+        )
 
     # 4. Streaming Execution when "Send Automatic Email" is clicked
     if send_btn:
@@ -703,9 +742,6 @@ with tab_chat:
                 active_card_placeholder = st.empty()
                 log_table_placeholder = st.empty()
 
-                # Get custom system prompt if set
-                custom_sys_prompt = model_cfg.get("system_prompt", "")
-
                 try:
                     stream_generator = run_email_batch_stream(
                         list_of_emails=recipients_list,
@@ -716,215 +752,174 @@ with tab_chat:
                         attachments=st.session_state.uploaded_resume_path,
                         look_back=look_back,
                         look_back_format=look_back_format,
-                        system_prompt=custom_sys_prompt,
                         custom_db_path=st.session_state.get("active_db_path"),
                     )
 
-                    curr_state = {}
-                    processed_log = []
+                    curr_state: dict = {}
+                    processed_log: list = []
                     sent_total = 0
                     failed_total = 0
+                    _RENDER_EVERY = 10
+                    _last_render = 0
 
-                    def _render_active_card(placeholder, s):
-                        if not s:
-                            return
-                        with placeholder.container():
-                            st.markdown("---")
+                    def _redraw(idx, tot, rem):
+                        """Throttled UI refresh."""
+                        with active_card_placeholder\
+                                .container():
+                            s = curr_state
                             st.markdown(
-                                f"#### 🔄 [{s['index']}/{s['total']}]"
-                                f" Processing: `{s['email']}`"
+                                f"#### 🔄 "
+                                f"[{s.get('index', idx)}"
+                                f"/{tot}] "
+                                f"`{s.get('email', '')}`"
                             )
-                            st.markdown(
-                                f"**From**: `{s['sender']}` ➡️"
-                                f" **To**: `{s['email']}`"
-                                f" | **Subject**: *'{s['subject']}'*"
-                            )
-                            # Use st.text directly — no expanders
-                            # inside placeholder.container() to
-                            # avoid StreamlitAPIException
-                            st.caption("📄 Template body:")
-                            st.text(s["gen_body"])
-
-                            mode = s.get("mode")
-                            if mode == "llm_success":
+                            _st = s.get("status", "")
+                            if _st == "sent":
                                 st.success(
-                                    f"🤖 **Personalized by AI!"
-                                    f"** Subject: *'{s['subject']}'*"
+                                    f"✅ Sent | "
+                                    f"Remaining: `{rem}`"
                                 )
-                                st.caption(
-                                    "📄 AI-personalized body:"
+                            elif (
+                                _st.startswith("fail")
+                                or _st == "error"
+                            ):
+                                st.error(
+                                    f"❌ Failed: "
+                                    f"`{s.get('email')}`"
                                 )
-                                st.text(s["ai_body"])
-                            elif mode == "llm_unavailable":
-                                reason = s.get(
-                                    "reason", "No LLM detected"
-                                )
-                                st.warning(
-                                    f"⚠️ **No LLM detected.**"
-                                    f" ({reason})\n\n"
-                                    f"Switching to template body."
-                                )
-                                st.caption("📄 Fallback body:")
-                                st.text(s["ai_body"])
-                            elif mode == "llm_incomplete_fallback":
-                                reason = s.get(
-                                    "reason",
-                                    "Incomplete email detected",
-                                )
-                                st.warning(
-                                    f"⚠️ **Incomplete email.**"
-                                    f" ({reason})\n\n"
-                                    f"Switched to fallback."
-                                )
-                                st.caption(
-                                    "📄 Fallback body applied:"
-                                )
-                                st.text(s["ai_body"])
-
-                            status = s.get("status")
-                            if status == "sending":
-                                st.caption(f"📤 Sending email to `{s['email']}`...")
-                            elif status == "sent":
-                                st.success(f"✅ **Email sent successfully to `{s['email']}`! Immediately updated Email_Storage.json.**")
-                                st.write(f"⏳ **Remaining email(s) left:** `{s.get('remaining', 0)}`")
-                            elif status and status.startswith("failed"):
-                                st.error(f"❌ **Failed to send email to `{s['email']}` ({status}).**")
-                                st.write(f"⏳ **Remaining email(s) left:** `{s.get('remaining', 0)}`")
+                        metrics_placeholder.markdown(
+                            f"**Processed:** `{idx}/{tot}`"
+                            f" | **Sent:** `{sent_total}`"
+                            f" | **Failed:**"
+                            f" `{failed_total}`"
+                            f" | **Remaining:** `{rem}`"
+                        )
+                        log_table_placeholder.dataframe(
+                            pd.DataFrame(processed_log),
+                            use_container_width=True,
+                            height=200,
+                        )
 
                     for event in stream_generator:
                         ev_type = event.get("event")
 
-                        # 1) Database overview
                         if ev_type == "init":
-                            t_db = event["total_emails_in_db"]
-                            sent_cnt = event["already_sent_count"]
-                            rem_cnt = event["remaining_to_send"]
+                            t_db = event[
+                                "total_emails_in_db"]
+                            sent_cnt = event[
+                                "already_sent_count"]
+                            rem_cnt = event[
+                                "remaining_to_send"]
                             lb_val = event["look_back"]
-                            lb_unit = event["look_back_format"]
-
-                            st.info(f"""
-📊 **1. In your database you have `{t_db}` email(s).**  
-⏱️ **2. From the last `{lb_val} {lb_unit}` you have already sent `{sent_cnt}` email(s).**  
-📬 **3. Remaining email(s) to process: `{rem_cnt}`.**
-""")
+                            lb_unit = event[
+                                "look_back_format"]
+                            st.info(
+                                f"📊 **DB:** `{t_db}` "
+                                f"| ⏱️ **Sent:** "
+                                f"`{sent_cnt}` "
+                                f"(last {lb_val} "
+                                f"{lb_unit}) "
+                                f"| 📬 **To send:** "
+                                f"`{rem_cnt}`"
+                            )
                             if rem_cnt == 0:
-                                st.warning("All recipients have been recently contacted within your look-back period. No new emails to dispatch.")
+                                st.warning(
+                                    "All recipients "
+                                    "contacted within "
+                                    "look-back period."
+                                )
                                 break
 
-                        # 2) Email start
                         elif ev_type == "email_start":
-                            idx = event["index"]
-                            tot = event["total"]
-                            e_target = event["email"]
-                            gen_body = event["generic_body"]
-                            gen_subj = event["generic_subject"]
-                            s_from = event["sender_email"]
-
                             curr_state = {
-                                "index": idx,
-                                "total": tot,
-                                "email": e_target,
-                                "sender": s_from,
-                                "subject": gen_subj,
-                                "gen_body": gen_body,
-                                "ai_body": None,
-                                "mode": None,
-                                "reason": None,
-                                "status": "generating",
-                                "remaining": tot - idx,
+                                "index": event["index"],
+                                "total": event["total"],
+                                "email": event["email"],
+                                "subject": event[
+                                    "generic_subject"],
+                                "status": "sending",
+                                "remaining": (
+                                    event["total"]
+                                    - event["index"]
+                                ),
                             }
-                            _render_active_card(active_card_placeholder, curr_state)
 
-                        # 3) LLM Success
-                        elif ev_type == "llm_success":
-                            curr_state["subject"] = event["subject"]
-                            curr_state["ai_body"] = event["body"]
-                            curr_state["mode"] = "llm_success"
-                            _render_active_card(active_card_placeholder, curr_state)
-
-                        # 4) Oops no LLM detected / Fallback
-                        elif ev_type == "llm_unavailable":
-                            curr_state["subject"] = event["subject"]
-                            curr_state["ai_body"] = event["body"]
-                            curr_state["mode"] = "llm_unavailable"
-                            curr_state["reason"] = event.get("reason", "No LLM detected")
-                            _render_active_card(active_card_placeholder, curr_state)
-
-                        elif ev_type == "llm_incomplete_fallback":
-                            curr_state["subject"] = event["subject"]
-                            curr_state["ai_body"] = event["body"]
-                            curr_state["mode"] = "llm_incomplete_fallback"
-                            curr_state["reason"] = event.get("reason", "Incomplete email detected")
-                            _render_active_card(active_card_placeholder, curr_state)
-
-                        # 5) Sending
-                        elif ev_type == "sending":
-                            curr_state["status"] = "sending"
-                            _render_active_card(active_card_placeholder, curr_state)
-
-                        # 6) Email Complete
                         elif ev_type == "email_complete":
                             idx = event["index"]
                             tot = event["total"]
-                            rem_left = event["remaining_emails_left"]
+                            rem_left = event[
+                                "remaining_emails_left"]
                             status = event["status"]
                             is_succ = event["success"]
                             target_e = event["email"]
 
-                            progress_bar.progress(idx / tot)
+                            progress_bar.progress(
+                                idx / tot
+                            )
                             if is_succ:
                                 sent_total += 1
-                                curr_state["status"] = "sent"
-                                sent_date_val = event.get("sent_date") or datetime.now().strftime("%Y-%m-%d")
-                                
-                                # Immediately update shared database in memory and on disk
-                                sync_database_update(target_e, sent_date_val)
+                                curr_state[
+                                    "status"] = "sent"
+                                sent_date_val = (
+                                    event.get(
+                                        "sent_date")
+                                    or datetime.now()
+                                    .strftime("%Y-%m-%d")
+                                )
+                                sync_database_update(
+                                    target_e,
+                                    sent_date_val,
+                                )
                             else:
                                 failed_total += 1
-                                curr_state["status"] = f"failed: {status}"
+                                curr_state[
+                                    "status"
+                                ] = f"failed:{status}"
 
-                            curr_state["remaining"] = rem_left
-                            _render_active_card(active_card_placeholder, curr_state)
-
-                            # Record in live audit log
-                            mode_label = "🤖 AI Personalized" if curr_state.get("mode") == "llm_success" else "📄 Template Fallback"
+                            curr_state[
+                                "remaining"] = rem_left
                             processed_log.append({
                                 "#": idx,
-                                "Recipient Email": target_e,
-                                "Subject": curr_state.get("subject", active_subject),
-                                "Status": "✅ Sent" if is_succ else f"❌ {status}",
-                                "Mode": mode_label,
+                                "Email": target_e,
+                                "Status": (
+                                    "✅ Sent"
+                                    if is_succ
+                                    else f"❌ {status}"
+                                ),
                             })
 
-                            # Update metrics row
-                            metrics_placeholder.markdown(
-                                f"**Processed:** `{idx}/{tot}` | **Sent:** `{sent_total}` | **Failed:** `{failed_total}` | **Remaining:** `{rem_left}`"
-                            )
+                            if (
+                                idx - _last_render
+                                >= _RENDER_EVERY
+                                or idx == tot
+                            ):
+                                _last_render = idx
+                                _redraw(idx, tot, rem_left)
 
-                            # Update live audit log table
-                            log_df = pd.DataFrame(processed_log)
-                            log_table_placeholder.dataframe(log_df, use_container_width=True, height=220)
-
-                        # 7) Batch Complete
                         elif ev_type == "batch_complete":
                             s_cnt = event["sent_count"]
-                            sk_cnt = event["skipped_count"]
+                            sk_cnt = event[
+                                "skipped_count"]
                             f_cnt = event["failed_count"]
                             tot_p = len(event["results"])
-
-                            summary_msg = f"""
-### 🎉 Batch Outreach Finished!
-- **Total Processed**: `{tot_p}`
-- **Successfully Sent**: `{s_cnt}`
-- **Skipped (Already Contacted)**: `{sk_cnt}`
-- **Failed**: `{f_cnt}`
-- **Database Status**: `Email_Storage.json` synchronized immediately!
-"""
+                            summary_msg = (
+                                f"### 🎉 Batch Done!\n"
+                                f"- **Processed**: "
+                                f"`{tot_p}`\n"
+                                f"- **Sent**: "
+                                f"`{s_cnt}`\n"
+                                f"- **Skipped**: "
+                                f"`{sk_cnt}`\n"
+                                f"- **Failed**: "
+                                f"`{f_cnt}`\n"
+                                f"- **DB**: synced ✅"
+                            )
                             st.balloons()
                             st.markdown(summary_msg)
-                            st.session_state.chat_messages.append({
+                            st.session_state\
+                                .chat_messages.append({
                                 "role": "assistant",
-                                "content": summary_msg
+                                "content": summary_msg,
                             })
 
                 except Exception as e:
@@ -933,190 +928,331 @@ with tab_chat:
 
 
 # ===========================================================================
-# TAB 2: Dynamic Subject, Body & System Prompt Inspector
+# TAB 2: Subject, Body & Email Inspector
 # ===========================================================================
 with tab_prompt_inspect:
-    st.markdown("### 🔍 Subject, Body & Dynamic System Prompt")
-    st.write("Inspect and dynamically configure the outreach subject, selected template body, and the system prompt governing your local reasoning model.")
+    st.markdown("### 🔍 Subject, Body & Email Inspector")
+    st.write(
+        "Inspect the outreach subject line and current"
+        " template body quality before sending."
+    )
 
     col_chk1, col_chk2 = st.columns(2)
 
-    # 1. Subject Line Check (Synchronized with current subject)
+    # 1. Subject Line Check
     with col_chk1:
-        st.markdown("#### 1️⃣ Dynamic Subject Line")
+        st.markdown("#### 1️⃣ Subject Line")
         active_subj = st.session_state.subject_line
-        st.markdown(f"**Current Subject Line:** `{active_subj}`")
+        st.markdown(
+            f"**Current Subject Line:** `{active_subj}`"
+        )
         s_len = len(active_subj.strip())
         s_words = len(active_subj.strip().split())
 
         if s_len == 0:
             st.error("❌ Subject line is empty.")
         elif s_len < 15:
-            st.warning(f"⚠️ Subject line is short ({s_len} chars). Include role and key strengths.")
+            st.warning(
+                f"⚠️ Subject line is short ({s_len} chars)."
+                " Include role and key strengths."
+            )
         elif s_len > 60:
-            st.info(f"ℹ️ Subject length is {s_len} chars. On mobile email clients, subject lines over 60 characters may be truncated.")
+            st.info(
+                f"ℹ️ Subject length is {s_len} chars."
+                " May be truncated on mobile clients."
+            )
         else:
-            st.success(f"✅ Subject line length is optimal ({s_len} chars, {s_words} words).")
+            st.success(
+                f"✅ Subject length is optimal"
+                f" ({s_len} chars, {s_words} words)."
+            )
 
-    # 2. General Body Quality Check (Synchronized with current body)
+    # 2. Body Quality Check
     with col_chk2:
         st.markdown("#### 2️⃣ Body Quality Validation")
         curr_body = st.session_state.generic_body
         body_words = len(curr_body.strip().split())
-        cand_name = (st.session_state.get("candidate_profile_data") or {}).get("name", "Rahul Singh")
-        body_report = email_validator.validate(curr_body, recipient_name="Recruiter", candidate_name=cand_name)
+        cand_name = (
+            st.session_state.get(
+                "candidate_profile_data"
+            ) or {}
+        ).get("name", "Rahul Singh")
+        body_report = email_validator.validate(
+            curr_body,
+            recipient_name="Recruiter",
+            candidate_name=cand_name,
+        )
 
         if body_report.is_valid:
-            st.success(f"✅ Current body passed quality check ({body_words} words). Has proper greeting, closing, and candidate signature.")
+            st.success(
+                f"✅ Body passed quality check"
+                f" ({body_words} words)."
+            )
         else:
-            st.warning(f"⚠️ Current body validation notes ({body_words} words):")
+            st.warning(
+                f"⚠️ Body validation notes"
+                f" ({body_words} words):"
+            )
             for issue in body_report.issues:
                 st.write(f"- {issue}")
 
     st.markdown("---")
 
-    # 3. Sender and Receiver Email Only (Synchronized with Shared Database)
+    # 3. Sender & Receiver Details
     st.markdown("#### 📬 Sender & Receiver Email Details")
 
     shared_db = st.session_state.memory_database or {}
     current_rec_list = list(shared_db.keys())
-    rec_source_tag = f"from shared database `Email_Storage.json` ({len(current_rec_list)} contacts)"
+    rec_source_tag = (
+        f"from shared database `Email_Storage.json`"
+        f" ({len(current_rec_list)} contacts)"
+    )
 
     col_sr1, col_sr2 = st.columns(2)
     with col_sr1:
-        st.markdown(f"**Sender Email:** `{sender_email or 'Not configured'}`")
+        st.markdown(
+            f"**Sender Email:**"
+            f" `{sender_email or 'Not configured'}`"
+        )
     with col_sr2:
         if current_rec_list:
-            st.markdown(f"**Receiver Email(s) ({len(current_rec_list)} total, {rec_source_tag}):**")
-            st.code("\n".join(current_rec_list), language="text")
+            st.markdown(
+                f"**Receiver Email(s)"
+                f" ({len(current_rec_list)} total,"
+                f" {rec_source_tag}):**"
+            )
+            emails_html = "<br>".join(
+                f"<code>{e}</code>"
+                for e in current_rec_list
+            )
+            st.markdown(
+                f"""
+<div style="max-height:220px;overflow-y:auto;
+            border:1px solid #E5E7EB;
+            border-radius:6px;padding:10px;
+            background:#F9FAFB;font-size:0.82rem;
+            line-height:1.7;">
+{emails_html}
+</div>""",
+                unsafe_allow_html=True,
+            )
         else:
-            st.markdown(f"**Receiver Email(s):** *None ({rec_source_tag})*")
-
-    st.markdown("---")
-
-    # 4. Dynamic System Prompt with candidate_profile.json Access
-    st.markdown("#### 3️⃣ System Prompt for Local LLM (DeepSeek-R1 / Ollama)")
-    st.write("If no custom prompt is supplied, the system automatically uses the **Generic System Prompt** generated dynamically from `candidate_profile.json`.")
-
-    generic_prompt_dynamic = build_generic_system_prompt()
-    saved_sys_prompt = model_cfg.get("system_prompt", "")
-
-    col_p_opts1, col_p_opts2 = st.columns([3, 1])
-    with col_p_opts2:
-        if st.button("🔄 Reset to Generic Prompt", use_container_width=True):
-            saved_sys_prompt = generic_prompt_dynamic
-            model_cfg["system_prompt"] = generic_prompt_dynamic
-            save_model_config(model_cfg)
-            st.rerun()
-
-    active_prompt_display = saved_sys_prompt if saved_sys_prompt.strip() else generic_prompt_dynamic
-
-    edited_sys_prompt = st.text_area(
-        "Active System Prompt (Editable with direct candidate profile integration):",
-        value=active_prompt_display,
-        height=340,
-        key="edit_system_prompt_area",
-        help="Instructs the LLM on respectful tone, double newlines (\\n\\n) between paragraphs, bullet points (•) for skills, and zero bracketed placeholders."
-    )
-
-    col_pr1, col_pr2 = st.columns([3, 1])
-    with col_pr2:
-        if st.button("💾 Save System Prompt", type="primary", use_container_width=True):
-            model_cfg["system_prompt"] = edited_sys_prompt.strip()
-            save_model_config(model_cfg)
-            st.success("✅ System prompt updated in `model_config.json`!")
+            st.markdown(
+                f"**Receiver Email(s):**"
+                f" *None ({rec_source_tag})*"
+            )
 
 
 # ===========================================================================
 # TAB 3: Database Manager (Modify & Delete - Synchronized with Shared Database)
 # ===========================================================================
 with tab_db:
-    st.markdown("### 🗄️ Database Manager — Modify & Delete")
+    st.markdown("### 🗄️ Database Manager")
 
-    # Use the shared database as single source of truth across all sections
     active_db = st.session_state.memory_database or {}
-    active_db_target = Path(st.session_state.user_loaded_db_path or DEFAULT_STORAGE_FILE)
-    st.info(f"📂 Currently managing shared database: `{DEFAULT_STORAGE_FILE.name}` ({len(active_db)} contacts)")
+    active_db_target = Path(
+        st.session_state.user_loaded_db_path
+        or DEFAULT_STORAGE_FILE
+    )
+    st.info(
+        f"📂 Shared database: "
+        f"`{DEFAULT_STORAGE_FILE.name}` "
+        f"({len(active_db)} contacts)"
+    )
 
-    all_emails = list(active_db.keys())
-    col_mod, col_del = st.columns(2)
+    st.markdown(
+        f"#### 📋 `{DEFAULT_STORAGE_FILE.name}`"
+    )
 
-    # 1. Modify Existing Record
-    with col_mod:
-        st.markdown("#### ✏️ Modify Contact Record")
-        if not all_emails:
-            st.info("Shared database is currently empty.")
-        else:
-            selected_edit_email = st.selectbox("Select email to modify:", options=all_emails, key="mod_select_email")
-            current_date_val = active_db.get(selected_edit_email, "")
-
-            new_email_val = st.text_input("Email Address:", value=selected_edit_email, key="mod_email_val")
-            new_date_val = st.text_input("Last Contacted Date (YYYY-MM-DD or leave blank):", value=current_date_val, key="mod_date_val")
-
-            if st.button("💾 Update Contact in Database", key="mod_save_btn", type="primary"):
-                if not is_valid_email(new_email_val):
-                    st.error("Please enter a valid email address.")
-                else:
-                    updated_db = update_email_in_database(
-                        active_db,
-                        old_email=selected_edit_email,
-                        new_email=new_email_val,
-                        new_date=new_date_val,
-                    )
-                    # Save immediately to Email_Storage.json and update session state
-                    save_email_database(updated_db, DEFAULT_STORAGE_FILE)
-                    if active_db_target.resolve() != DEFAULT_STORAGE_FILE.resolve():
-                        save_email_database(updated_db, active_db_target)
-                    st.session_state.memory_database = updated_db
-                    st.success(f"Contact updated successfully in `{DEFAULT_STORAGE_FILE.name}`!")
-                    st.rerun()
-
-    # 2. Delete Record(s)
-    with col_del:
-        st.markdown("#### 🗑️ Delete Contact Record(s)")
-        if not all_emails:
-            st.info("No records to delete.")
-        else:
-            selected_to_delete = st.multiselect(
-                "Select email(s) to remove:",
-                options=all_emails,
-                key="del_multiselect"
-            )
-
-            delete_scrape_text = st.text_area(
-                "Or paste text/script to scrape and remove matching emails:",
-                placeholder="Paste emails or text containing addresses you want removed...",
-                height=90,
-                key="del_text_area",
-            )
-
-            if st.button("🗑️ Delete Selected Contacts", type="secondary", key="del_action_btn"):
-                targets = set(selected_to_delete)
-                if delete_scrape_text.strip():
-                    targets.update(extract_emails_from_text(delete_scrape_text))
-
-                if not targets:
-                    st.warning("No emails selected or found in text to delete.")
-                else:
-                    updated_db, count_deleted = delete_emails_from_database(active_db, list(targets))
-                    # Save immediately to Email_Storage.json and update session state
-                    save_email_database(updated_db, DEFAULT_STORAGE_FILE)
-                    if active_db_target.resolve() != DEFAULT_STORAGE_FILE.resolve():
-                        save_email_database(updated_db, active_db_target)
-                    st.session_state.memory_database = updated_db
-                    st.success(f"Deleted **{count_deleted}** contact(s) from `{DEFAULT_STORAGE_FILE.name}`.")
-                    st.rerun()
-
-    st.markdown("---")
-    st.markdown(f"#### 📋 Current Shared Database Table: `{DEFAULT_STORAGE_FILE.name}`")
-    if active_db:
-        df_display = pd.DataFrame([
-            {"#": i + 1, "Email": k, "Domain": k.split("@")[-1] if "@" in k else "unknown", "Last Contacted Date": v or "Never Contacted"}
-            for i, (k, v) in enumerate(active_db.items())
-        ])
-        st.dataframe(df_display, use_container_width=True, height=280)
-    else:
+    if not active_db:
         st.info("The database is currently empty.")
+    else:
+        PAGE_SIZE = 50
+        all_keys = list(active_db.keys())
+        total_pages = max(
+            1, (len(all_keys) + PAGE_SIZE - 1) // PAGE_SIZE
+        )
+
+        if "db_page" not in st.session_state:
+            st.session_state.db_page = 1
+        st.session_state.db_page = max(
+            1,
+            min(
+                st.session_state.db_page, total_pages
+            ),
+        )
+
+        col_pg1, col_pg2, col_pg3 = st.columns(
+            [1, 2, 1]
+        )
+        with col_pg1:
+            if st.button(
+                "◀ Prev",
+                disabled=(
+                    st.session_state.db_page <= 1
+                ),
+                key="db_prev_page",
+            ):
+                st.session_state.db_page -= 1
+                st.rerun()
+        with col_pg2:
+            st.caption(
+                f"Page {st.session_state.db_page} "
+                f"of {total_pages} "
+                f"({len(all_keys)} total contacts, "
+                f"{PAGE_SIZE} per page)"
+            )
+        with col_pg3:
+            if st.button(
+                "Next ▶",
+                disabled=(
+                    st.session_state.db_page
+                    >= total_pages
+                ),
+                key="db_next_page",
+            ):
+                st.session_state.db_page += 1
+                st.rerun()
+
+        start = (st.session_state.db_page - 1) * PAGE_SIZE
+        page_keys = all_keys[start: start + PAGE_SIZE]
+
+        _db_rows = [
+            {
+                "Select": False,
+                "#": start + i + 1,
+                "Email": k,
+                "Domain": (
+                    k.split("@")[-1]
+                    if "@" in k
+                    else "unknown"
+                ),
+                "Last Contacted Date": (
+                    active_db[k] or ""
+                ),
+            }
+            for i, k in enumerate(page_keys)
+        ]
+
+        edited_df = st.data_editor(
+            pd.DataFrame(_db_rows),
+            use_container_width=True,
+            height=320,
+            hide_index=True,
+            column_config={
+                "Select": st.column_config.CheckboxColumn(
+                    "✅", width="small"
+                ),
+                "#": st.column_config.NumberColumn(
+                    "#", width="small", disabled=True
+                ),
+                "Email": st.column_config.TextColumn(
+                    "Email"
+                ),
+                "Domain": st.column_config.TextColumn(
+                    "Domain", disabled=True
+                ),
+                "Last Contacted Date":
+                    st.column_config.TextColumn(
+                        "Last Contacted Date"
+                    ),
+            },
+            key=f"db_editor_p{st.session_state.db_page}",
+        )
+
+        selected_rows = edited_df[
+            edited_df["Select"] == True  # noqa: E712
+        ]
+        n_selected = len(selected_rows)
+        st.caption(f"{n_selected} row(s) selected.")
+
+        col_db_save, col_db_del, _ = st.columns(
+            [1, 1, 2]
+        )
+
+        with col_db_save:
+            if st.button(
+                "💾 Save Modifications",
+                type="primary",
+                use_container_width=True,
+                key="db_save_edits_btn",
+            ):
+                new_db: dict = dict(active_db)
+                errors: list = []
+                for _, row in edited_df.iterrows():
+                    email_val = str(
+                        row["Email"]
+                    ).strip().lower()
+                    date_val = str(
+                        row["Last Contacted Date"]
+                    ).strip()
+                    if not is_valid_email(email_val):
+                        errors.append(email_val)
+                        continue
+                    orig = page_keys[
+                        int(row["#"]) - start - 1
+                    ]
+                    if orig != email_val:
+                        new_db.pop(orig, None)
+                    new_db[email_val] = date_val
+                if errors:
+                    st.error(
+                        f"Invalid email(s) skipped: "
+                        f"{', '.join(errors)}"
+                    )
+                save_email_database(
+                    new_db, DEFAULT_STORAGE_FILE
+                )
+                if (
+                    active_db_target.resolve()
+                    != DEFAULT_STORAGE_FILE.resolve()
+                ):
+                    save_email_database(
+                        new_db, active_db_target
+                    )
+                st.session_state.memory_database = new_db
+                st.success(
+                    f"✅ Changes saved to "
+                    f"`{DEFAULT_STORAGE_FILE.name}`!"
+                )
+                st.rerun()
+
+        with col_db_del:
+            if st.button(
+                "🗑️ Delete Selected",
+                type="secondary",
+                use_container_width=True,
+                key="db_delete_selected_btn",
+                disabled=(n_selected == 0),
+            ):
+                targets = list(
+                    selected_rows["Email"]
+                    .str.strip().str.lower()
+                )
+                updated_db, count_deleted = (
+                    delete_emails_from_database(
+                        active_db, targets
+                    )
+                )
+                save_email_database(
+                    updated_db, DEFAULT_STORAGE_FILE
+                )
+                if (
+                    active_db_target.resolve()
+                    != DEFAULT_STORAGE_FILE.resolve()
+                ):
+                    save_email_database(
+                        updated_db, active_db_target
+                    )
+                st.session_state.memory_database = (
+                    updated_db
+                )
+                st.success(
+                    f"Deleted **{count_deleted}** "
+                    f"contact(s) from "
+                    f"`{DEFAULT_STORAGE_FILE.name}`."
+                )
+                st.rerun()
 
 
 # ===========================================================================
@@ -1264,7 +1400,9 @@ with tab_linkedin:
     st.markdown("### 🔗 LinkedIn Post Email Scraper")
     st.write(
         "Scrape emails from LinkedIn posts visible in "
-        "your Edge browser, then send via template."
+        "your browser (Edge, Chrome, Firefox, Brave, "
+        "or your system default). Log into LinkedIn "
+        "first, then click Launch."
     )
 
     # ── Load scraper config ──────────────────────────
@@ -1283,6 +1421,12 @@ with tab_linkedin:
         st.session_state.li_streak_paused = False
     if "li_open_mode" not in st.session_state:
         st.session_state.li_open_mode = "Feed"
+    if "li_stop_event" not in st.session_state:
+        st.session_state.li_stop_event = None
+    if "li_total_sent" not in st.session_state:
+        st.session_state.li_total_sent = 0
+    if "li_total_found" not in st.session_state:
+        st.session_state.li_total_found = 0
 
     # ── Settings Section ─────────────────────────────
     with st.expander(
@@ -1572,17 +1716,20 @@ with tab_linkedin:
         )
     with col_js2:
         open_jobs_btn = st.button(
-            "🔍 Open Job Search in Edge",
+            "🔍 Open Job Search in Browser",
             use_container_width=True,
             key="li_open_jobs_btn",
-            help="Opens LinkedIn job search in Edge.",
+            help=(
+                "Opens LinkedIn job search in your "
+                "default or currently open browser."
+            ),
         )
 
     if open_jobs_btn:
         try:
             from linkedin_scraper.window_manager import (
                 build_linkedin_job_search_url,
-                launch_edge,
+                launch_browser,
             )
             titles = [
                 t.strip()
@@ -1593,9 +1740,10 @@ with tab_linkedin:
                 titles
             )
             with st.spinner(
-                "Opening LinkedIn job search in Edge..."
+                "Opening LinkedIn job search "
+                "in your browser..."
             ):
-                launched = launch_edge(job_url)
+                launched = launch_browser(job_url)
             if launched:
                 if titles:
                     titles_str = ", ".join(titles)
@@ -1612,8 +1760,9 @@ with tab_linkedin:
                 )
             else:
                 st.error(
-                    "❌ Could not launch Edge. "
-                    "Please open Edge manually."
+                    "❌ Could not open browser. "
+                    "Please open your browser manually "
+                    "and navigate to LinkedIn."
                 )
         except Exception as js_err:
             st.error(
@@ -1624,15 +1773,26 @@ with tab_linkedin:
 
     # ── Scraping Controls ────────────────────────────
     st.markdown("#### 🚀 Scraping Controls")
-    col_launch, col_clear = st.columns([2, 1])
+    col_launch, col_stop, col_clear = st.columns(
+        [2, 1, 1]
+    )
 
     with col_launch:
         launch_btn = st.button(
-            "🚀 Launch Edge & Start Scraping",
+            "🚀 Launch Browser & Start Scraping",
             type="primary",
             use_container_width=True,
             key="li_launch_btn",
             disabled=st.session_state.li_scraping,
+        )
+
+    with col_stop:
+        stop_btn = st.button(
+            "🛑 Stop Scraping",
+            type="secondary",
+            use_container_width=True,
+            key="li_stop_btn",
+            disabled=not st.session_state.li_scraping,
         )
 
     with col_clear:
@@ -1642,16 +1802,30 @@ with tab_linkedin:
             key="li_clear_btn",
         ):
             st.session_state.li_found_emails = []
+            st.session_state.li_total_sent = 0
+            st.session_state.li_total_found = 0
             st.rerun()
+
+    # Stop button sets the threading.Event
+    if stop_btn and st.session_state.li_stop_event:
+        st.session_state.li_stop_event.set()
+        st.session_state.li_scraping = False
+        st.info("⏹️ Stop signal sent. Finishing current post...")
 
     # ── Live Scraping Progress ───────────────────────
     if launch_btn:
+        import threading as _threading
+        stop_ev = _threading.Event()
+        st.session_state.li_stop_event = stop_ev
         st.session_state.li_scraping = True
         st.session_state.li_found_emails = []
+        st.session_state.li_total_sent = 0
+        st.session_state.li_total_found = 0
 
         try:
             from linkedin_scraper.window_manager import (
                 ensure_edge_ready,
+                build_linkedin_job_search_url,
             )
             from linkedin_scraper.scroller import (
                 scroll_and_scrape,
@@ -1659,10 +1833,15 @@ with tab_linkedin:
             from linkedin_scraper.ocr_extractor import (
                 warm_up_ocr,
             )
+            from email_sender.smtp import open_smtp_session
+            from email_sender.sender import send_email
+            from ai_email_writer.generator import (
+                get_template_sequence,
+                fill_template,
+            )
 
             current_scraper_cfg = get_scraper_config()
 
-            # Warm up OCR in background thread
             if current_scraper_cfg.get(
                 "ocr", {}
             ).get("warm_up_on_start", True):
@@ -1670,21 +1849,14 @@ with tab_linkedin:
                     current_scraper_cfg.get("ocr", {})
                 )
 
-            # Determine URL: use job search URL if
-            # job titles were entered, else feed URL
             titles_for_launch = [
                 t.strip()
                 for t in job_titles_input.split(",")
                 if t.strip()
             ]
-
             if titles_for_launch:
-                from linkedin_scraper.window_manager\
-                    import build_linkedin_job_search_url
-                launch_url = (
-                    build_linkedin_job_search_url(
-                        titles_for_launch
-                    )
+                launch_url = build_linkedin_job_search_url(
+                    titles_for_launch
                 )
             else:
                 launch_url = (
@@ -1692,116 +1864,281 @@ with tab_linkedin:
                     .get("linkedin", {})
                     .get(
                         "feed_url",
-                        "https://www.linkedin.com"
-                        "/feed/",
+                        "https://www.linkedin.com/feed/",
                     )
                 )
 
-            # Launch / focus Edge
             with st.spinner(
-                "Launching Edge browser..."
+                "Launching browser..."
             ):
                 ready = ensure_edge_ready(launch_url)
 
             if not ready:
                 st.warning(
-                    "⚠️ Edge window not detected. "
-                    "Attempting to proceed anyway — "
-                    "please ensure Edge is open with "
-                    "LinkedIn visible."
+                    "⚠️ Browser window not detected. "
+                    "Proceeding anyway — keep your "
+                    "browser open and logged into "
+                    "LinkedIn."
                 )
-
-            if ready or True:  # proceed even if uncertain
+            else:
                 st.success(
-                    "✅ Edge is ready. Starting scan..."
+                    "✅ Browser is ready. "
+                    "Starting scan..."
                 )
-
-            progress_placeholder = st.empty()
-            log_placeholder = st.empty()
-            log_lines: list[str] = []
 
             try:
-                from resource_manager import (
-                    get_safe_workers,
-                )
-                workers = get_safe_workers(
-                    current_scraper_cfg
-                )
+                from resource_manager import get_safe_workers
+                workers = get_safe_workers(current_scraper_cfg)
             except Exception:
                 workers = 2
 
-            for event in scroll_and_scrape(
-                scraper_cfg=current_scraper_cfg,
-                workers=workers,
-            ):
-                ev = event.get("event")
+            # Build send config
+            li_sender = sender_email
+            li_password = sender_password
+            email_conf = get_email_config()
+            li_subject = (
+                st.session_state.subject_line
+                or email_conf.get("subject", "Job Application")
+            )
+            li_profile = (
+                st.session_state.get("candidate_profile_data")
+                or get_candidate_profile()
+            )
+            li_tmpl_cfg = current_scraper_cfg.get(
+                "template",
+                {"mode": "random", "no_consecutive_repeat": True},
+            )
 
-                if ev == "started":
-                    log_lines.append(
-                        "🟢 Scraping started..."
+            # Open one persistent SMTP session for entire run
+            li_session = None
+            if li_sender and li_password:
+                try:
+                    li_session = open_smtp_session(
+                        li_sender, li_password
+                    )
+                except Exception as conn_err:
+                    st.error(
+                        f"❌ SMTP connection failed: {conn_err}"
                     )
 
-                elif ev == "skipped":
-                    log_lines.append(
-                        f"⚡ Post "
-                        f"{event['post']} — "
-                        f"{event['reason']}, "
-                        f"skipped"
-                    )
+            metrics_ph = st.empty()
+            phase_ph = st.empty()
+            log_placeholder = st.empty()
+            log_lines: list = []
+            total_found = 0
+            total_sent = 0
+            total_failed = 0
 
-                elif ev == "found":
-                    email = event["email"]
-                    st.session_state\
-                        .li_found_emails\
-                        .append(email)
-                    log_lines.append(
-                        f"✅ Post "
-                        f"{event['post']} — "
-                        f"new: {email}"
-                    )
-
-                elif ev == "duplicate":
-                    log_lines.append(
-                        f"🔁 Post "
-                        f"{event['post']} — "
-                        f"duplicate: "
-                        f"{event['email']}, "
-                        f"skipped"
-                    )
-
-                elif ev == "streak":
-                    log_lines.append(
-                        f"⚠️ {event['count']} "
-                        f"consecutive posts with "
-                        f"no new emails"
-                    )
-                    st.session_state\
-                        .li_streak_paused = True
-
-                elif ev == "error":
-                    log_lines.append(
-                        f"❌ {event['message']}"
-                    )
-                    break
-
-                elif ev == "done":
-                    log_lines.append(
-                        f"🏁 Done! Found "
-                        f"{event['total_found']} "
-                        f"new emails across "
-                        f"{event['posts']} posts."
-                    )
-
-                # Update live log display
+            def _update_log(phase: str = ""):
+                """Refresh all 3 UI sections."""
+                metrics_ph.markdown(
+                    f"🔍 **Found:** `{total_found}`"
+                    f" │ ✅ **Sent:** `{total_sent}`"
+                    f" │ ❌ **Failed:**"
+                    f" `{total_failed}`"
+                )
+                if phase:
+                    phase_ph.info(phase)
                 log_placeholder.code(
-                    "\n".join(log_lines[-20:]),
+                    "\n".join(log_lines[-25:]),
                     language="text",
                 )
-                progress_placeholder.caption(
-                    f"Found so far: "
-                    f"**{len(st.session_state.li_found_emails)}** "
-                    f"new emails"
+
+            try:
+                for event in scroll_and_scrape(
+                    scraper_cfg=current_scraper_cfg,
+                    stop_event=stop_ev,
+                    workers=workers,
+                ):
+                    ev = event.get("event")
+
+                    if ev == "started":
+                        log_lines.append(
+                            "🟢 Scraping started — "
+                            "runs until you click Stop."
+                        )
+                        _update_log(
+                            "🔍 Scraping LinkedIn — "
+                            "auto-sends every 10 emails found."
+                        )
+
+                    elif ev == "skipped":
+                        log_lines.append(
+                            f"⚡ Post {event['post']} — "
+                            f"{event['reason']}, skipped"
+                        )
+
+                    elif ev == "found":
+                        total_found += 1
+                        st.session_state.li_found_emails\
+                            .append(event["email"])
+                        log_lines.append(
+                            f"📧 Post {event['post']} — "
+                            f"found: {event['email']}"
+                        )
+
+                    elif ev == "duplicate":
+                        log_lines.append(
+                            f"🔁 Post {event['post']} — "
+                            f"duplicate: {event['email']}"
+                        )
+
+                    elif ev == "streak":
+                        log_lines.append(
+                            f"⚠️ {event['count']} consecutive"
+                            f" posts with no new emails"
+                        )
+
+                    elif ev == "send_batch":
+                        batch = event["emails"]
+                        log_lines.append(
+                            f"📤 Sending batch of "
+                            f"{len(batch)} emails..."
+                        )
+                        _update_log(
+                            f"📤 Sending batch of "
+                            f"{len(batch)} emails — "
+                            f"scraping paused..."
+                        )
+
+                        if not li_session:
+                            log_lines.append(
+                                "⚠️ No SMTP session — "
+                                "skipping send."
+                            )
+                        else:
+                            seq = get_template_sequence(
+                                count=len(batch),
+                                template_cfg=li_tmpl_cfg,
+                            )
+                            for b_email, t_idx in zip(
+                                batch, seq
+                            ):
+                                rec_name = (
+                                    infer_recipient_name(
+                                        b_email
+                                    ) or "there"
+                                )
+                                body = fill_template(
+                                    template_index=t_idx,
+                                    profile=li_profile,
+                                    recipient_name=rec_name,
+                                )
+                                if not body:
+                                    total_failed += 1
+                                    log_lines.append(
+                                        f"❌ {b_email} — "
+                                        f"template {t_idx} "
+                                        f"missing"
+                                    )
+                                    continue
+                                try:
+                                    ok = send_email(
+                                        recipient_email=(
+                                            b_email
+                                        ),
+                                        subject=li_subject,
+                                        body=body,
+                                        sender_email=(
+                                            li_sender
+                                        ),
+                                        sender_password=(
+                                            li_password
+                                        ),
+                                        session=li_session,
+                                        skip_lookback_check=(
+                                            True
+                                        ),
+                                    )
+                                    if ok:
+                                        total_sent += 1
+                                        log_lines.append(
+                                            f"✅ Sent "
+                                            f"{b_email} "
+                                            f"(t{t_idx})"
+                                        )
+                                        sync_database_update(
+                                            b_email,
+                                            datetime.now()
+                                            .strftime(
+                                                "%Y-%m-%d"
+                                            ),
+                                        )
+                                    else:
+                                        total_failed += 1
+                                        log_lines.append(
+                                            f"❌ Failed "
+                                            f"{b_email}"
+                                        )
+                                except Exception as se:
+                                    total_failed += 1
+                                    log_lines.append(
+                                        f"❌ Error "
+                                        f"{b_email}: {se}"
+                                    )
+
+                        log_lines.append(
+                            f"📦 Batch done — "
+                            f"sent {total_sent} total. "
+                            f"Resuming scrape..."
+                        )
+                        _update_log(
+                            "🔍 Resuming scrape — "
+                            "looking for more emails..."
+                        )
+
+                    elif ev == "error":
+                        log_lines.append(
+                            f"❌ {event['message']}"
+                        )
+
+                    elif ev == "stopped":
+                        log_lines.append(
+                            f"🏁 Stopped. "
+                            f"Total found: "
+                            f"{event['total_found']} | "
+                            f"Posts scanned: "
+                            f"{event['posts_scanned']}"
+                        )
+                        _update_log(
+                            f"🏁 Stopped — "
+                            f"found {event['total_found']} emails "
+                            f"across "
+                            f"{event['posts_scanned']} posts. "
+                            f"Saving to DB..."
+                        )
+                        continue
+
+                    _update_log(
+                        "🔍 Scraping LinkedIn —"
+                        " auto-sends every 10"
+                        " emails found."
+                    )
+
+            finally:
+                if li_session:
+                    try:
+                        li_session.quit()
+                    except Exception:
+                        pass
+                st.session_state.li_total_sent = total_sent
+                st.session_state.li_total_found = total_found
+
+            # Save all found emails to DB
+            if st.session_state.li_found_emails:
+                ingest_and_save_emails(
+                    raw_input=(
+                        st.session_state.li_found_emails
+                    ),
+                    create_timestamped_backup=True,
                 )
+            st.success(
+                f"🎉 Session complete! "
+                f"Found: **{total_found}** | "
+                f"Sent: **{total_sent}** | "
+                f"Failed: **{total_failed}** | "
+                f"Saved to Email_Storage.json"
+            )
 
         except ImportError as imp_err:
             st.error(
@@ -1813,247 +2150,27 @@ with tab_linkedin:
             st.error(f"❌ Scraping error: {err}")
         finally:
             st.session_state.li_scraping = False
+            st.session_state.li_stop_event = None
 
     # ── Found Emails Display ─────────────────────────
-    found = st.session_state.li_found_emails
-    if found:
+    _found = st.session_state.li_found_emails
+    if _found:
         st.markdown(
             f"#### 📋 Found This Session "
-            f"({len(found)} emails)"
+            f"({len(_found)} emails | "
+            f"✅ Sent: "
+            f"{st.session_state.li_total_sent})"
         )
-        st.code("\n".join(found), language="text")
-
-        st.markdown("---")
-
-        # ── Template Selection ───────────────────────
-        st.markdown("#### 📧 Template Selection")
-
-        col_tmpl1, col_tmpl2 = st.columns([2, 1])
-        with col_tmpl1:
-            tmpl_mode = st.radio(
-                "Template mode:",
-                ["🎲 Random (no consecutive repeats)",
-                 "📄 Specific template"],
-                key="li_tmpl_mode",
-                horizontal=True,
-            )
-
-        available_tmpls: list[int] = []
-        try:
-            from ai_email_writer.generator import (
-                get_available_templates,
-            )
-            available_tmpls = get_available_templates()
-        except Exception:
-            available_tmpls = [1, 2, 3, 4, 5]
-
-        fixed_idx = None
-        if "Specific" in tmpl_mode:
-            with col_tmpl2:
-                fixed_idx = st.selectbox(
-                    "Select template:",
-                    options=available_tmpls,
-                    key="li_fixed_tmpl",
-                )
-
-        # Preview selected template
-        try:
-            from ai_email_writer.generator import (
-                fill_template,
-            )
-            preview_idx = (
-                fixed_idx
-                if fixed_idx is not None
-                else (
-                    available_tmpls[0]
-                    if available_tmpls
-                    else 1
-                )
-            )
-            profile = (
-                st.session_state.get(
-                    "candidate_profile_data"
-                )
-                or get_candidate_profile()
-            )
-            preview_body = fill_template(
-                template_index=preview_idx,
-                profile=profile,
-                recipient_name="[Recipient]",
-            )
-            if preview_body:
-                with st.expander(
-                    f"👁️ Preview template "
-                    f"{preview_idx}",
-                    expanded=False,
-                ):
-                    st.text(preview_body[:500] + "...")
-        except Exception:
-            pass
-
-        # Save template config
-        new_tmpl_cfg = {
-            "mode": (
-                "random"
-                if "Random" in tmpl_mode
-                else "fixed"
-            ),
-            "fixed_template_index": fixed_idx,
-            "no_consecutive_repeat": True,
-        }
-
-        st.markdown("---")
-
-        # ── Send Button ──────────────────────────────
-        send_li_btn = st.button(
-            "📤 Send via Template & Save to DB",
-            type="primary",
-            use_container_width=True,
-            key="li_send_btn",
+        st.code(
+            "\n".join(_found), language="text"
         )
-
-        if send_li_btn:
-            li_sender = sender_email
-            li_password = sender_password
-
-            if not li_sender or not li_password:
-                st.error(
-                    "Please provide Gmail address and "
-                    "App Password in the sidebar."
-                )
-            else:
-                # Build template sequence
-                try:
-                    from ai_email_writer.generator import (
-                        get_template_sequence,
-                        fill_template,
-                    )
-                    from email_sender.batch import (
-                        run_email_batch_parallel,
-                    )
-                    from email_db_helper import (
-                        ingest_and_save_emails,
-                    )
-
-                    profile = (
-                        st.session_state.get(
-                            "candidate_profile_data"
-                        )
-                        or get_candidate_profile()
-                    )
-                    email_conf = get_email_config()
-                    subject = (
-                        st.session_state.subject_line
-                        or email_conf.get(
-                            "subject", "Job Application"
-                        )
-                    )
-
-                    # Save template cfg
-                    updated_scraper = get_scraper_config()
-                    updated_scraper[
-                        "template"
-                    ] = new_tmpl_cfg
-                    save_scraper_config(updated_scraper)
-
-                    tmpl_sequence = get_template_sequence(
-                        count=len(found),
-                        template_cfg=new_tmpl_cfg,
-                    )
-
-                    send_progress = st.empty()
-                    send_log: list[str] = []
-                    sent_count = 0
-                    failed_count = 0
-
-                    for idx, (
-                        email, tmpl_idx
-                    ) in enumerate(
-                        zip(found, tmpl_sequence),
-                        start=1,
-                    ):
-                        from ai_email_writer.recipient\
-                            import infer_recipient_name
-                        rec_name = (
-                            infer_recipient_name(email)
-                            or "there"
-                        )
-                        body = fill_template(
-                            template_index=tmpl_idx,
-                            profile=profile,
-                            recipient_name=rec_name,
-                        )
-
-                        if not body:
-                            send_log.append(
-                                f"⚠️ {email} — "
-                                f"template {tmpl_idx} "
-                                f"not found, skipped"
-                            )
-                            continue
-
-                        try:
-                            from email_sender.sender\
-                                import send_email
-                            success = send_email(
-                                recipient_email=email,
-                                subject=subject,
-                                body=body,
-                                sender_email=li_sender,
-                                sender_password=(
-                                    li_password
-                                ),
-                                look_back=int(
-                                    email_conf.get(
-                                        "look_back", 1
-                                    )
-                                ),
-                            )
-                            if success:
-                                sent_count += 1
-                                send_log.append(
-                                    f"✅ {email} — "
-                                    f"sent "
-                                    f"(template "
-                                    f"{tmpl_idx})"
-                                )
-                            else:
-                                failed_count += 1
-                                send_log.append(
-                                    f"❌ {email} — "
-                                    f"failed"
-                                )
-                        except Exception as se:
-                            failed_count += 1
-                            send_log.append(
-                                f"❌ {email} — "
-                                f"error: {se}"
-                            )
-
-                        send_progress.code(
-                            "\n".join(send_log),
-                            language="text",
-                        )
-
-                    # Save all found emails to DB
-                    ingest_and_save_emails(
-                        raw_input=found,
-                        create_timestamped_backup=True,
-                    )
-
-                    st.success(
-                        f"🎉 Done! Sent: **{sent_count}** "
-                        f"| Failed: **{failed_count}** "
-                        f"| Saved to Email_Storage.json"
-                    )
-
-                except Exception as send_err:
-                    st.error(
-                        f"❌ Send error: {send_err}"
-                    )
     else:
         st.info(
             "No emails found yet. "
-            "Click **🚀 Launch Edge & Start Scraping** "
-            "to begin."
+            "Click **🚀 Launch Browser & Start "
+            "Scraping** to begin. "
+            "Emails are sent automatically "
+            "every 10 found. "
+            "Click **🛑 Stop Scraping** to stop."
         )
+

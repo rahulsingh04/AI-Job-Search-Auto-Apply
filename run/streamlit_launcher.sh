@@ -6,7 +6,7 @@
 
 run_streamlit_launch() {
     printf '\n%b\n' \
-        "${YELLOW}[STEP 5/5] Starting Streamlit...${NC}"
+        "${YELLOW}[STEP 3/3] Starting Streamlit...${NC}"
     printf '%b\n' \
         "${CYAN}+------------------------------------------------------------------+${NC}"
     printf '%b\n' \

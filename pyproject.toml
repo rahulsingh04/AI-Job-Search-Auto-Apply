@@ -1,42 +1,65 @@
 [tool.poetry]
 name = "ai-job-auto-apply"
-version = "0.4.0"
-description = "AI-powered job-application email sender using local Ollama models and Streamlit UI"
-authors = ["RAHUL KUMAR SINGH <javarahul04@gmail.com>"]
+version = "0.5.0"
+description = "AI-powered job-application email sender with LinkedIn scraper, template pipeline, and Streamlit UI"
+authors = ["Rahul Singh <javarahul04@gmail.com>"]
 readme = "README.md"
 packages = [
     { include = "ai_email_writer", from = "src" },
     { include = "email_sender", from = "src" },
+    { include = "linkedin_scraper", from = "src" },
     { include = "config_loader.py", from = "src" },
     { include = "email_db_helper.py", from = "src" },
     { include = "resource_manager.py", from = "src" },
-    { include = "linkedin_scraper", from = "src" },
 ]
 
 [tool.poetry.dependencies]
 python = ">=3.10,<4.0"
-langchain-ollama = ">=1.1.0,<2.0.0"
-langchain-core = ">=1.0.0,<2.0.0"
-pydantic = ">=2.7.0,<3.0.0"
+
+# ── UI ──────────────────────────────────────────────
 streamlit = ">=1.30.0,<2.0.0"
+
+# ── Data validation ─────────────────────────────────
+pydantic = ">=2.7.0,<3.0.0"
+
+# ── Data handling ───────────────────────────────────
 pandas = ">=2.0.0,<3.0.0"
 numpy = ">=1.24.0,<3.0.0"
 openpyxl = ">=3.1.0,<4.0.0"
+
+# ── Resume parsing ──────────────────────────────────
 pypdf = ">=4.0.0,<7.0.0"
 python-docx = ">=1.1.0,<2.0.0"
-watchdog = ">=3.0.0,<7.0.0"
+
+# ── Email / SMTP ────────────────────────────────────
+# smtplib is stdlib — no install needed
+
+# ── System monitoring ───────────────────────────────
 psutil = ">=5.9.0"
+watchdog = ">=3.0.0,<7.0.0"
+
+# ── LinkedIn scraper — screen capture ───────────────
 mss = ">=9.0.0"
+Pillow = ">=10.0.0"
+
+# ── LinkedIn scraper — OCR ──────────────────────────
 easyocr = ">=1.7.0"
+opencv-python-headless = ">=4.8.0"
+
+# ── LinkedIn scraper — browser automation ───────────
 pyautogui = ">=0.9.54"
 pygetwindow = ">=0.0.9"
+
+# ── Deep learning backend for EasyOCR ───────────────
+torch = ">=2.0.0"
+torchvision = ">=0.15.0"
 
 [tool.poetry.group.dev]
 optional = true
 
 [tool.poetry.group.dev.dependencies]
-ipykernel = ">=6.29"
 pytest = ">=7.0.0"
+ipykernel = ">=6.29"
 
 [build-system]
 requires = ["poetry-core>=1.2.0,<3.0.0"]

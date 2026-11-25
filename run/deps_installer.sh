@@ -6,7 +6,7 @@
 
 run_deps_install() {
     printf '\n%b\n' \
-        "${YELLOW}[STEP 4/5] Installing dependencies...${NC}"
+        "${YELLOW}[STEP 2/3] Installing dependencies...${NC}"
 
     if [ ! -f "$PROJECT_ROOT/pyproject.toml" ]; then
         print_error "pyproject.toml missing; cannot install."

@@ -10,16 +10,15 @@ DEFAULT_STORAGE_FILE = PROJECT_ROOT / "Email_Storage.json"
 
 
 def get_storage_file() -> Path:
-    """Resolve the storage file path, guaranteeing absolute path to project root."""
+    """Resolve the storage file path, guaranteeing absolute path."""
     env_path = os.getenv("EMAIL_STORAGE_FILE")
     if env_path:
         p = Path(env_path).expanduser()
-        return p if p.is_absolute() else (PROJECT_ROOT / p).resolve()
+        return (
+            p if p.is_absolute()
+            else (PROJECT_ROOT / p).resolve()
+        )
     return DEFAULT_STORAGE_FILE
-
-
-# For backwards-compatibility with code importing STORAGE_FILE
-STORAGE_FILE = get_storage_file()
 
 
 def load_email_storage(custom_path: Optional[Union[Path, str]] = None) -> dict:
